@@ -159,6 +159,7 @@ def fill_credentials(page: ChromiumPage, username: str, password: str) -> None:
     account_input = first_available(
         page,
         [
+            'css:input.account',
             'css:input[placeholder*="手机号"]',
             'css:input[placeholder*="账号"]',
             'css:input[type="text"]',
@@ -168,6 +169,7 @@ def fill_credentials(page: ChromiumPage, username: str, password: str) -> None:
     password_input = first_available(
         page,
         [
+            'css:input.password',
             'css:input[placeholder*="密码"]',
             'css:input[type="password"]',
         ],
@@ -181,6 +183,163 @@ def fill_credentials(page: ChromiumPage, username: str, password: str) -> None:
     account_input.input(username)
     password_input.clear()
     password_input.input(password)
+
+
+def check_terms_checkbox(page: ChromiumPage) -> None:
+    """勾选"我已阅读并同意"协议复选框。"""
+    checkbox_inner = page.ele(
+        "css:.el-checkbox.term-checkbox .el-checkbox__inner", timeout=3
+    )
+    if not checkbox_inner:
+        return
+    is_checked = page.ele("css:.el-checkbox.term-checkbox.is-checked", timeout=1)
+    if is_checked:
+        return
+    checkbox_inner.click(by_js=True)
+    print("[*] 已勾选协议复选框")
+    time.sleep(0.5)
+
+
+def handle_sms_validate_dialog(
+    page: ChromiumPage, max_captcha_retries: int = 6
+) -> bool:
+    """处理登录后的短信验证弹窗：识别图形验证码 -> 获取短信验证码 -> 等待用户输入 -> 提交。
+
+    登录 API 返回成功后，前端会弹出短信验证对话框，需完成：
+    1. 识别图形验证码（OCR）
+    2. 点击"获取验证码"发送短信
+    3. 等待用户输入短信验证码（从 stdin 读取）
+    4. 点击"确定"提交
+    """
+    # 等待弹窗出现
+    captcha_input = page.ele('css:input[placeholder*="图形验证码"]', timeout=10)
+    if not captcha_input:
+        print("[*] 未检测到短信验证弹窗，跳过。")
+        return True
+
+    print("[*] 检测到短信验证弹窗，开始处理...")
+
+    for captcha_attempt in range(1, max_captcha_retries + 1):
+        # 1. 识别图形验证码
+        captcha_img = page.ele("css:.box-form-item-code img", timeout=5)
+        if not captcha_img:
+            print("[-] 未找到图形验证码图片。")
+            return False
+
+        img_bytes = captcha_img.get_screenshot(as_bytes=True)
+        ocr = ddddocr.DdddOcr(show_ad=False)
+        captcha_code = ocr.classification(img_bytes).strip()
+        print(f"[*] 图形验证码识别结果: {captcha_code} ({captcha_attempt}/{max_captcha_retries})")
+
+        if not captcha_code:
+            captcha_img.click(by_js=True)
+            time.sleep(2)
+            continue
+
+        # 2. 填写图形验证码
+        captcha_input = page.ele('css:input[placeholder*="图形验证码"]', timeout=5)
+        captcha_input.clear()
+        captcha_input.input(captcha_code)
+
+        # 3. 点击"获取验证码"
+        sms_btn = page.ele("css:button.box-form-item-sms", timeout=5)
+        if not sms_btn:
+            print("[-] 未找到获取验证码按钮。")
+            return False
+        sms_btn.click(by_js=True)
+        print("[*] 已点击获取验证码")
+        time.sleep(3)
+
+        # 4. 检查 toast 消息
+        toast_text = get_latest_toast(page, timeout=5)
+        if toast_text:
+            print(f"[*] 提示: {toast_text}")
+            if "图形验证码" in toast_text and "错误" in toast_text:
+                # 刷新验证码重试
+                captcha_img.click(by_js=True)
+                time.sleep(2)
+                continue
+            if "频繁" in toast_text:
+                time.sleep(10)
+                continue
+
+        # 5. 等待用户输入短信验证码
+        sms_code = ""
+        sms_code_file = f"/tmp/ctyun_sms_code_{os.getenv('APP_USER', 'default')}"
+
+        if sys.stdin.isatty():
+            try:
+                sms_code = input("[*] 请输入收到的短信验证码: ").strip()
+            except EOFError:
+                pass
+        else:
+            # 非交互模式（cron 等），等待 300 秒让用户通过 docker exec 输入
+            print(
+                f"[*] 非交互模式，请执行以下命令输入验证码:\n"
+                f"    docker exec -it ctyun_sign_{os.getenv('APP_USER', '')} "
+                f"bash -c 'echo YOUR_CODE > {sms_code_file}'"
+            )
+            # 清除旧文件
+            if os.path.exists(sms_code_file):
+                os.remove(sms_code_file)
+            wait_end = time.time() + 300
+            while time.time() < wait_end:
+                if os.path.exists(sms_code_file):
+                    try:
+                        with open(sms_code_file, "r") as f:
+                            sms_code = f.read().strip()
+                        os.remove(sms_code_file)
+                        if sms_code:
+                            break
+                    except Exception:
+                        pass
+                remaining = int(wait_end - time.time())
+                if remaining % 30 == 0 and remaining > 0:
+                    print(f"[*] 等待短信验证码输入... 剩余 {remaining} 秒")
+                time.sleep(2)
+
+        if not sms_code:
+            print("[!] 未获取到短信验证码。")
+            return False
+
+        # 6. 填写短信验证码并提交
+        sms_input = page.ele('css:input[placeholder*="短信验证码"]', timeout=5)
+        if not sms_input:
+            print("[-] 未找到短信验证码输入框。")
+            return False
+        sms_input.clear()
+        sms_input.input(sms_code)
+
+        confirm_btn = page.ele(
+            "css:button.el-button--primary.box-form-item-submit", timeout=5
+        )
+        if not confirm_btn:
+            print("[-] 未找到确定按钮。")
+            return False
+        confirm_btn.click(by_js=True)
+        print("[*] 已提交短信验证码")
+        time.sleep(5)
+
+        # 7. 检查验证结果
+        toast_text = get_latest_toast(page, timeout=5)
+        if toast_text:
+            print(f"[*] 验证提示: {toast_text}")
+            if "验证码" in toast_text and "错误" in toast_text:
+                continue
+
+        # 检查是否已离开登录页
+        if "/login" not in page.url:
+            print("[*] 短信验证成功！")
+            return True
+
+        # 检查弹窗是否消失
+        captcha_input = page.ele('css:input[placeholder*="图形验证码"]', timeout=3)
+        if not captcha_input:
+            print("[*] 短信验证成功！")
+            return True
+
+    print("[!] 短信验证失败，已达最大重试次数。")
+    return False
 
 
 def fill_captcha_if_possible(page: ChromiumPage) -> bool:
@@ -1033,6 +1192,8 @@ def execute_login(
 
             # 填写账号密码
             fill_credentials(page, username, password)
+            # 勾选协议复选框
+            check_terms_checkbox(page)
             break
 
         except Exception:
@@ -1052,6 +1213,14 @@ def execute_login(
 
             fill_captcha_if_possible(page)
             click_login_button(page)
+
+            # 处理短信验证弹窗（登录 API 成功后可能弹出）
+            sms_dialog = page.ele('css:input[placeholder*="图形验证码"]', timeout=5)
+            if sms_dialog:
+                if not handle_sms_validate_dialog(page):
+                    return False
+                if is_login_success(page):
+                    return True
 
             toast_text = get_latest_toast(page, timeout=20)
             if toast_text:
@@ -1093,7 +1262,6 @@ class NumericOcrSolver:
 
     def _init_engine(self) -> None:
         self.ocr = ddddocr.DdddOcr(show_ad=False)
-        self.ocr.set_ranges(0)
 
     def solve(self, image_data: bytes) -> str:
         try:
